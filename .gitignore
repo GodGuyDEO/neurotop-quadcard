@@ -1,0 +1,5 @@
+dist/
+bpytop.orig
+bpytop.conf.pre-neurotop.bak
+__pycache__/
+*.py[cod]

@@ -1883,6 +1883,7 @@ class Graphs:
 	disk_io: Dict[str, Dict[str, Graph]] = {}
 	gpu_util: Dict[int, Graph] = {}
 	gpu_mem: Dict[int, Graph] = {}
+	link: Graph = NotImplemented
 
 class Meter:
 	'''Creates a percentage meter
@@ -2732,6 +2733,7 @@ class LinkProbe:
 	peak: float = 0.0
 	mode: str = "N/A"
 	detail: str = ""
+	connection: str = "N/A"
 	_failed: bool = False
 
 	@classmethod
@@ -2744,21 +2746,52 @@ class LinkProbe:
 
 	@classmethod
 	def _fabric(cls):
+		"""Identify the multi-GPU interconnect from what the driver actually reports."""
 		smi = which("nvidia-smi")
-		if not smi:
-			return ("N/A", "nvidia-smi missing")
-		try:
-			topo = subprocess.check_output([smi, "topo", "-m"], stderr=subprocess.DEVNULL, universal_newlines=True, timeout=2)
-			if re.search(r'\bNV[0-9]+\b', topo):
-				return ("NVLink", "bonded link")
-		except Exception:
-			pass
-		try:
-			p2p = subprocess.check_output([smi, "topo", "-p2p", "r"], stderr=subprocess.DEVNULL, universal_newlines=True, timeout=2)
-			if "OK" in p2p:
-				return ("PCIe P2P", "peer copy")
-		except Exception:
-			pass
+		topo, bridge = "", ""
+		if smi:
+			try:
+				topo = subprocess.check_output([smi, "topo", "-m"], stderr=subprocess.DEVNULL, universal_newlines=True, timeout=2)
+			except Exception:
+				pass
+			try:
+				q = subprocess.check_output([smi, "-q"], stderr=subprocess.DEVNULL, universal_newlines=True, timeout=3)
+				m = re.search(r'Bridge Chip\s*\n\s*Type\s*:\s*([^\n]+)', q)
+				if m: bridge = m.group(1).strip()
+			except Exception:
+				pass
+		if re.search(r'\bNV[0-9]+\b', topo):
+			cls.connection = "NVLink"
+			return (cls.connection, "topology reports NV bonds")
+		vendors = {"nvidia": 0, "amd": 0, "intel": 0}
+		lspci = which("lspci")
+		raw = ""
+		if lspci:
+			try:
+				raw = subprocess.check_output([lspci, "-nn"], stderr=subprocess.DEVNULL, universal_newlines=True, timeout=2)
+			except Exception:
+				pass
+		for line in raw.splitlines():
+			if not any(k in line for k in ("VGA compatible controller", "Display controller", "3D controller")): continue
+			if "NVIDIA Corporation" in line: vendors["nvidia"] += 1
+			elif "AMD/ATI" in line or "Advanced Micro Devices" in line: vendors["amd"] += 1
+			elif "Intel Corporation" in line: vendors["intel"] += 1
+		if vendors["nvidia"]:
+			if bridge and bridge.upper() not in ("N/A", "NONE", "UNKNOWN"):
+				cls.connection = "SLI HB" if "HB" in bridge.upper() else "SLI"
+				return (cls.connection, f'bridge chip: {bridge}')
+			cls.connection = "PCIe P2P"
+			return (cls.connection, "SLI bridge: not reported" if vendors["nvidia"] > 1 else "single GPU")
+		if vendors["amd"] > 1:
+			cls.connection = "CrossFire / XConnect"
+			return (cls.connection, f'{vendors["amd"]} AMD GPUs')
+		if vendors["amd"] == 1:
+			cls.connection = "PCIe P2P"
+			return (cls.connection, "single AMD GPU")
+		if vendors["intel"]:
+			cls.connection = "Intel PCIe P2P"
+			return (cls.connection, "no branded bridge; oneAPI / Level Zero")
+		cls.connection = "N/A"
 		return ("N/A", "no link data")
 
 	@classmethod
@@ -2980,12 +3013,21 @@ class GpuBox(Box):
 			if cy < h and i != len(gpu.gpus) - 1:
 				out += f'{Mv.to(y+cy, x)}{THEME.div_line}{Symbol.h_line * w}'
 				cy += 1
-		link_rate = getattr(gpu, 'link_rate', -1)
-		if link_rate >= 0:
-			link_s = f'Link {getattr(gpu, "link_mode", "?")}: {link_rate:5.2f} GB/s  peak {getattr(gpu, "link_peak", 0):5.2f}'
-		else:
-			link_s = f'Link {getattr(gpu, "link_mode", "N/A")}: {getattr(gpu, "link_detail", "") or "N/A"}'
-		out += f'{Mv.to(y+h, x)}{THEME.main_fg}{link_s[:w]:<{w}}'
+		link_rate = max(0.0, getattr(gpu, 'link_rate', -1))
+		link_mode = getattr(gpu, 'link_mode', 'N/A')
+		peak = max(0.0, getattr(gpu, 'link_peak', 0))
+		label = f'{link_mode[:18]:<18} {link_rate:5.2f}GB/s'
+		gw = min(20, max(0, w - len(label) - 14))
+		graph_s = ""
+		if gw >= 4:
+			if Graphs.link is NotImplemented or getattr(cls, "_link_gw", 0) != gw:
+				Graphs.link = Graph(gw, 1, THEME.gradient["cpu"], list(getattr(gpu, "link_hist", [])) or [0] * gw, max_value=16000, round_up_low=True)
+				cls._link_gw = gw
+			graph_s = Graphs.link(int(link_rate * 1000))
+		out += f'{Mv.to(y+h, x)}{THEME.main_fg}{label}{graph_s}{Term.fg}'
+		peak_s = f'pk {peak:5.2f}'
+		if w > len(peak_s) + 2:
+			out += f'{Mv.to(y+h, x + w - len(peak_s))}{peak_s}'
 		Draw.buffer(cls.buffer, f'{out}{Term.fg}', only_save=Menu.active)
 		cls.resized = cls.redraw = False
 
@@ -3801,6 +3843,7 @@ class GpuCollector(Collector):
 	link_peak: float = 0.0
 	link_mode: str = "N/A"
 	link_detail: str = ""
+	link_hist: List[int] = []
 	_link_tick: int = 0
 	util_hist: Dict[int, List[int]] = {}
 	mem_hist: Dict[int, List[int]] = {}
@@ -3898,11 +3941,12 @@ class GpuCollector(Collector):
 			cls.gpus = entries
 			cls.error = ""
 			cls._link_tick += 1
-			if cls._link_tick % 5 == 1 or cls.link_rate < 0:
+			if cls._link_tick % 10 == 1 or cls.link_mode == "N/A":
 				cls.link_mode, cls.link_detail = LinkProbe._fabric()
-				cls.link_rate = LinkProbe.measure()
-				cls.link_peak = max(cls.link_peak, cls.link_rate)
-				GpuBox.redraw = True
+			cls.link_rate = LinkProbe.measure()
+			cls.link_peak = max(cls.link_peak, cls.link_rate)
+			cls.link_hist = (cls.link_hist + [int(max(0.0, cls.link_rate) * 1000)])[-200:]
+			GpuBox.redraw = True
 		elif not cls.gpus:
 			cls.error = "No GPU data available"
 

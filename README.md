@@ -199,3 +199,25 @@ Link PCIe P2P:  6.33 GB/s  peak  6.77
 - 4x TITAN X Pascal: `PCIe P2P: 6.33 GB/s (peer copy)`.
 - 2x RTX 2080 Ti: `PCIe P2P: 3.26 GB/s (peer copy)`.
 - GPU panel draw buffer contains the link row at the bottom of the box.
+
+## Animated link rate and connection type (2026-11-26)
+
+The bottom GPU row now uses NeuroTop's own `Graph` renderer, the same animated
+braille/gradient style as the CPU graph:
+
+```
+PCIe P2P            6.33GB/s⢠⣤⣤⣤⣤⣤⣤⣤⣤⣤⣤pk  6.77
+```
+
+- The graph scrolls once per collector tick, scaled to 16 GB/s full scale.
+- The label is the detected interconnect, not a guess:
+  - `NVLink` when `nvidia-smi topo -m` reports `NV#` bonds.
+  - `SLI HB` / `SLI` when `nvidia-smi -q` reports a Bridge Chip type.
+  - `PCIe P2P` with detail `SLI bridge: not reported` when the driver reports
+    `Bridge Chip Type: N/A` (the case on the 4x GP102 testbed, even with a
+    physical HB bridge fitted — the driver does not expose it).
+  - `CrossFire / XConnect` for 2+ AMD GPUs, `Intel PCIe P2P` for Intel GPUs
+    (Intel has no branded consumer bridge; multi-GPU runs over PCIe via
+    oneAPI / Level Zero).
+- `neurotop --link-probe` prints the detected type and rate, e.g.
+  `PCIe P2P: 6.29 GB/s (SLI bridge: not reported)`.
